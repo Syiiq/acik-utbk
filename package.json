@@ -1,1 +1,1 @@
-{"name":"acik-utbk","version":"1.0.0","private":true,"license":"UNLICENSED","scripts":{"build":"rm -rf public && mkdir -p public && cat situs.tgz.* | tar xzf - -C public && ls public | head -40"}}
+{"name":"acik-utbk","version":"1.1.0","private":true,"license":"UNLICENSED","scripts":{"build":"rm -rf public && mkdir -p public && cat situs.tgz.* | tar xzf - -C public && tar xzf kode.tgz -C public && ls public | head -40"}}
