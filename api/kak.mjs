@@ -7,35 +7,53 @@ function jatah(ip) {
   if (a.length >= 150 || a.filter(x => t - x < 6e4).length >= 10) return false;
   a.push(t); pakai.set(ip, a); if (pakai.size > 5000) pakai.delete(pakai.keys().next().value); return true;
 }
-const gagal = (code, status) => Response.json({ code }, { status, headers: { 'Cache-Control': 'no-store' } });
-export function GET() { return Response.json({ siap: !!process.env.GEMINI_API_KEY }, { headers: { 'Cache-Control': 'no-store' } }); }
-export async function POST(req) {
+const badan = async req => {
+  if (req.body !== undefined && req.body !== null) return typeof req.body === 'string' || Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString()) : req.body;
+  const c = []; for await (const x of req) c.push(x); return JSON.parse(Buffer.concat(c).toString());
+};
+/* satu permintaan ke satu model; menyerah kalau kata pertama tidak datang dalam batas waktu */
+async function panggil(m, kunci, contents, cfg, batas) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), batas);
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:streamGenerateContent?alt=sse`, { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': kunci }, body: JSON.stringify({ systemInstruction: { parts: [{ text: SISTEM }] }, contents, generationConfig: cfg }) });
+    if (!r.ok) return { status: r.status, isi: (await r.text()).slice(0, 300) };
+    const it = kata(r.body), a = await it.next();
+    if (a.done) return { status: 502, isi: 'kosong' };
+    return { status: 200, awal: a.value, it, ctl };
+  } catch (e) { return { status: 504, isi: String(e && e.name) + ' ' + String(e && e.cause && e.cause.code || '') }; } finally { clearTimeout(t); }
+}
+async function* kata(body) {
+  const dek = new TextDecoder(); let sisa = '';
+  const ambil = l => { if (!l.startsWith('data:')) return ''; try { return (JSON.parse(l.slice(5)).candidates?.[0]?.content?.parts || []).filter(x => x.text && !x.thought).map(x => x.text).join(''); } catch { return ''; } };
+  for await (const d of body) { sisa += dek.decode(d, { stream: true }); const a = sisa.split('\n'); sisa = a.pop(); for (const l of a) { const x = ambil(l); if (x) yield x; } }
+  const x = ambil(sisa); if (x) yield x;
+}
+export default async function handler(req, res) {
+  const jawab = (status, o) => { res.statusCode = status; res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store'); res.end(JSON.stringify(o)); };
   const kunci = (process.env.GEMINI_API_KEY || '').trim();
-  if (!kunci) return gagal('belum_siap', 503);
-  const asal = req.headers.get('origin'), host = req.headers.get('x-forwarded-host') || req.headers.get('host');
-  try { if (!asal || new URL(asal).host !== host) return gagal('dilarang', 403); } catch { return gagal('dilarang', 403); }
-  if (!jatah((req.headers.get('x-forwarded-for') || '?').split(',')[0].trim())) return gagal('rate_limited', 429);
-  let b; try { b = await req.json(); } catch { return gagal('salah', 400); }
+  if (req.method === 'GET') return jawab(200, { siap: !!kunci });
+  if (req.method !== 'POST') return jawab(405, { code: 'salah' });
+  if (!kunci) return jawab(503, { code: 'belum_siap' });
+  const h = req.headers, host = h['x-forwarded-host'] || h.host;
+  try { if (!h.origin || new URL(h.origin).host !== host) return jawab(403, { code: 'dilarang' }); } catch { return jawab(403, { code: 'dilarang' }); }
+  if (!jatah(String(h['x-forwarded-for'] || '?').split(',')[0].trim())) return jawab(429, { code: 'rate_limited' });
+  let b; try { b = await badan(req); } catch { return jawab(400, { code: 'salah' }); }
   const p = Array.isArray(b.pesan) ? b.pesan.slice(-24) : [], g = Array.isArray(b.gambar) ? b.gambar.slice(0, 3) : [];
-  if (!p.length || p.at(-1).role !== 'user' || p.some(m => !m || typeof m.content !== 'string' || !['user', 'assistant'].includes(m.role)) || p.reduce((a, m) => a + m.content.length, 0) > 80000 || g.some(x => typeof x !== 'string' || x.length > 3e6)) return gagal('salah', 400);
+  if (!p.length || p.at(-1).role !== 'user' || p.some(m => !m || typeof m.content !== 'string' || !['user', 'assistant'].includes(m.role)) || p.reduce((a, m) => a + m.content.length, 0) > 80000 || g.some(x => typeof x !== 'string' || x.length > 3e6)) return jawab(400, { code: 'salah' });
   const contents = p.map(m => ({ role: m.role === 'user' ? 'user' : 'model', parts: [{ text: m.content || ' ' }] }));
   contents.at(-1).parts.unshift(...g.map(data => ({ inlineData: { mimeType: 'image/jpeg', data } })));
-  let r, akhir = 0;
+  const berat = b.tier === 'complex'; let r, akhir = 502;
   luar: for (const m of MODEL) for (const pikir of [true, false]) {
-    const generationConfig = { maxOutputTokens: 8192, ...(b.json ? { responseMimeType: 'application/json' } : {}), ...(pikir ? { thinkingConfig: { thinkingLevel: b.tier === 'complex' ? 'medium' : 'low' } } : {}) };
-    try {
-      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:streamGenerateContent?alt=sse`, { method: 'POST', signal: req.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': kunci }, body: JSON.stringify({ systemInstruction: { parts: [{ text: SISTEM }] }, contents, generationConfig }) });
-    } catch (e) { if (req.signal.aborted) return gagal('batal', 499); akhir = 502; r = null; break; }
-    if (r.ok) break luar;
-    akhir = r.status; const isi = (await r.text()).slice(0, 300); console.warn('kak', m, akhir, isi); r = null;
-    if (/API_KEY_INVALID|API key not valid/.test(isi) || akhir === 401) return gagal('kunci_salah', 503);
+    const t0 = Date.now();
+    r = await panggil(m, kunci, contents, { maxOutputTokens: 8192, ...(b.json ? { responseMimeType: 'application/json' } : {}), ...(pikir ? { thinkingConfig: { thinkingLevel: berat ? 'medium' : 'low' } } : {}) }, berat ? 20000 : 9000);
+    console.log('kak', m, pikir ? 'pikir' : 'biasa', r.status, Date.now() - t0 + 'ms', r.isi || '');
+    if (r.status === 200) break luar;
+    akhir = r.status;
+    if (/API_KEY_INVALID|API key not valid/.test(r.isi) || akhir === 401) return jawab(503, { code: 'kunci_salah' });
     if (akhir !== 400) break; /* 400: coba lagi tanpa pengaturan berpikir */
   }
-  if (!r) return gagal(akhir === 429 ? 'rate_limited' : 'gagal', akhir === 429 ? 429 : 502);
-  const dek = new TextDecoder(), enk = new TextEncoder(); let sisa = '';
-  const baris = (l, c) => { if (!l.startsWith('data:')) return; try { for (const x of JSON.parse(l.slice(5)).candidates?.[0]?.content?.parts || []) if (x.text && !x.thought) c.enqueue(enk.encode(x.text)); } catch {} };
-  return new Response(r.body.pipeThrough(new TransformStream({
-    transform(d, c) { sisa += dek.decode(d, { stream: true }); const a = sisa.split('\n'); sisa = a.pop(); a.forEach(l => baris(l, c)); },
-    flush(c) { baris(sisa, c); }
-  })), { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' } });
+  if (r.status !== 200) return jawab(akhir === 429 ? 429 : 502, { code: akhir === 429 ? 'rate_limited' : 'gagal' });
+  res.on('close', () => r.ctl.abort());
+  res.statusCode = 200; res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Accel-Buffering', 'no');
+  res.write(r.awal); try { for await (const x of r.it) res.write(x); } catch (e) { console.warn('kak putus', e && e.name); } res.end();
 }
